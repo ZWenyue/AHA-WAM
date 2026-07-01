@@ -7,7 +7,7 @@ defaults:
   - task: null
 
 
-output_dir: path/to/checkpoints/${hydra:runtime.choices.task}-${now:%Y-%m-%d}_${now:%H-%M-%S}
+output_dir: ./user_checkpoints/${hydra:runtime.choices.task}-${now:%Y-%m-%d}_${now:%H-%M-%S}
 
 # dataloading
 batch_size: 2

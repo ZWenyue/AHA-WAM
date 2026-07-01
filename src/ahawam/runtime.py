@@ -500,8 +500,13 @@ def _configure_dataset_history(dataset, model_cfg: DictConfig | None) -> None:
     )
 
 
-def build_datasets(data_cfg: DictConfig, model_cfg: DictConfig | None = None):
-    train_ds = instantiate(data_cfg.train)
+def build_datasets(
+    data_cfg: DictConfig,
+    model_cfg: DictConfig | None = None,
+    *,
+    seed: int = 42,
+):
+    train_ds = instantiate(data_cfg.train, seed=int(seed))
     _configure_dataset_history(train_ds, model_cfg)
     if data_cfg.get("val") is None:
         val_ds = train_ds
@@ -513,7 +518,11 @@ def build_datasets(data_cfg: DictConfig, model_cfg: DictConfig | None = None):
         logger.info(
             "Building val dataset with pretrained_norm_stats: %s", pretrained_norm_stats
         )
-        val_ds = instantiate(data_cfg.val, pretrained_norm_stats=pretrained_norm_stats)
+        val_ds = instantiate(
+            data_cfg.val,
+            pretrained_norm_stats=pretrained_norm_stats,
+            seed=int(seed),
+        )
         _configure_dataset_history(val_ds, model_cfg)
     return train_ds, val_ds
 
@@ -559,7 +568,7 @@ def run_training(cfg: DictConfig):
         (torch.cuda.device_count() if torch.cuda.is_available() else 0),
     )
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-    train_ds, val_ds = build_datasets(cfg.data, cfg.model)
+    train_ds, val_ds = build_datasets(cfg.data, cfg.model, seed=int(cfg.seed))
 
     trainer = Wan22Trainer(
         cfg=cfg,

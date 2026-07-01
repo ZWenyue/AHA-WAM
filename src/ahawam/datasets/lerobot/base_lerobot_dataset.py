@@ -14,6 +14,115 @@ logger = get_logger(__name__)
 
 MAX_GETITEM_ATTEMPT = 5
 
+
+def _available_episode_indices(meta: LeRobotDatasetMetadata) -> list[int]:
+    """Episode indices present in both episodes.jsonl and episodes_stats."""
+    available = sorted(set(meta.episodes.keys()) & set(meta.episodes_stats.keys()))
+    if not available:
+        raise ValueError(
+            f"No usable episodes found for dataset {meta.repo_id} at {meta.root}."
+        )
+    return available
+
+
+def _parse_lerobot_split(split_spec: str) -> tuple[int, int]:
+    """Parse LeRobot split like ``0:60`` into ``(start, end)`` (end exclusive)."""
+    if ":" not in split_spec:
+        raise ValueError(f"Invalid LeRobot split spec: {split_spec!r}")
+    start_str, end_str = split_spec.split(":", 1)
+    return int(start_str), int(end_str)
+
+
+def _episodes_in_split_range(available: list[int], split_spec: str) -> list[int]:
+    start, end = _parse_lerobot_split(split_spec)
+    return [ep_idx for ep_idx in available if start <= ep_idx < end]
+
+
+def _select_episode_indices(
+    meta: LeRobotDatasetMetadata,
+    *,
+    is_training_set: bool,
+    val_set_proportion: float,
+    seed: int,
+    split_name: str | None = None,
+) -> list[int]:
+    """Select episodes, honoring ``meta/info.json`` splits when configured."""
+    available = _available_episode_indices(meta)
+    available_set = set(available)
+    splits = meta.info.get("splits") or {}
+    selected: list[int] | None = None
+    pool_split_label: str | None = None
+
+    if split_name is not None:
+        if split_name not in splits:
+            raise ValueError(
+                f"Split {split_name!r} not found in info.json for {meta.repo_id}. "
+                f"Available: {sorted(splits)}"
+            )
+        selected = _episodes_in_split_range(available, splits[split_name])
+        pool_split_label = split_name
+    elif is_training_set and "train" in splits:
+        selected = _episodes_in_split_range(available, splits["train"])
+        pool_split_label = "train"
+    elif not is_training_set:
+        if "val" in splits:
+            selected = _episodes_in_split_range(available, splits["val"])
+            pool_split_label = "val"
+        elif "test" in splits:
+            selected = _episodes_in_split_range(available, splits["test"])
+            pool_split_label = "test"
+        elif "train" in splits:
+            train_eps = set(_episodes_in_split_range(available, splits["train"]))
+            selected = sorted(available_set - train_eps)
+            pool_split_label = "complement_of_train"
+
+    if selected is None:
+        selected = list(available)
+        pool_split_label = "all_available"
+
+    if not selected:
+        raise ValueError(
+            f"No episodes selected for {meta.repo_id} "
+            f"(is_training_set={is_training_set}, split_name={split_name!r}, splits={splits})."
+        )
+
+    pool_episodes = list(selected)
+    random_split_applied = val_set_proportion >= 1e-6
+    if random_split_applied:
+        split_idx = int(len(selected) * (1 - val_set_proportion))
+        rng = np.random.default_rng(seed)
+        shuffled = list(selected)
+        rng.shuffle(shuffled)
+        selected = shuffled[:split_idx] if is_training_set else shuffled[split_idx:]
+
+    role = "train" if is_training_set else "val"
+    if is_training_set:
+        if random_split_applied:
+            logger.info(
+                "Dataset %s %s episodes (%d from %d pool split %r, "
+                "val_set_proportion=%s seed=%s): %s",
+                meta.repo_id,
+                role,
+                len(selected),
+                len(pool_episodes),
+                pool_split_label,
+                val_set_proportion,
+                seed,
+                sorted(selected),
+            )
+        else:
+            logger.info(
+                "Dataset %s %s episodes (%d, split %r): %s",
+                meta.repo_id,
+                role,
+                len(selected),
+                pool_split_label,
+                sorted(selected),
+            )
+
+    return selected
+
+
 class BaseLerobotDataset(torch.utils.data.Dataset):
     def __init__(
         self,
@@ -30,6 +139,7 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         val_set_proportion: float = 0.05, 
         is_training_set: bool = False,
         seed: int = 42,
+        split_name: str | None = None,
 
         # sampling
         global_sample_stride: int = 1,
@@ -74,7 +184,10 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         delta_timestamps = {}
         for meta in self.image_meta:
             key = meta["key"]
-            meta["lerobot_key"] = f"observation.images.{key}" if key != "default" else "observation.images"
+            if "lerobot_key" not in meta:
+                meta["lerobot_key"] = (
+                    f"observation.images.{key}" if key != "default" else "observation.images"
+                )
             image_steps = (
                 self.image_sample_indices
                 if self.image_sample_indices is not None
@@ -86,31 +199,29 @@ class BaseLerobotDataset(torch.utils.data.Dataset):
         
         for meta in self.state_meta:
             key = meta["key"]
-            meta["lerobot_key"] = f"observation.state.{key}" if key != "default" else "observation.state"
+            if "lerobot_key" not in meta:
+                meta["lerobot_key"] = (
+                    f"observation.state.{key}" if key != "default" else "observation.state"
+                )
             delta_timestamps[meta["lerobot_key"]] = [
                 (t * global_sample_stride) / fps for t in range(-past_obs_size, -past_obs_size + obs_size)
             ]
         
         for meta in self.action_meta:
             key = meta["key"]
-            meta["lerobot_key"] = f"action.{key}" if key != "default" else "action"
+            if "lerobot_key" not in meta:
+                meta["lerobot_key"] = f"action.{key}" if key != "default" else "action"
             delta_timestamps[meta["lerobot_key"]] = [(t * global_sample_stride) / fps for t in range(-past_action_size, -past_action_size + action_size)]
 
         episodes = {}
-        if val_set_proportion < 1e-6:
-            for meta in metas:
-                episodes.update({meta.repo_id: list(range(meta.total_episodes))})
-        else:
-            for meta in metas:
-                split_idx = int(meta.total_episodes * (1 - val_set_proportion))
-                # random shuffle episode indices before splitting
-                episode_indices = list(range(meta.total_episodes))
-                rng = np.random.default_rng(seed)
-                rng.shuffle(episode_indices)
-                if self.is_training_set:
-                    episodes.update({meta.repo_id: [episode_indices[i] for i in range(split_idx)]})
-                else:
-                    episodes.update({meta.repo_id: [episode_indices[i] for i in range(split_idx, meta.total_episodes)]})
+        for meta in metas:
+            episodes[meta.repo_id] = _select_episode_indices(
+                meta,
+                is_training_set=self.is_training_set,
+                val_set_proportion=val_set_proportion,
+                seed=seed,
+                split_name=split_name,
+            )
 
         self.multi_dataset = MultiLeRobotDataset(
             dataset_dirs=self.dataset_dirs,

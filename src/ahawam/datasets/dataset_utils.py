@@ -81,6 +81,20 @@ class CenterCrop:
         return transforms_F.center_crop(video, [img_h, img_w])
 
 
+def resize_center_crop(
+    video: torch.Tensor | Image.Image,
+    img_h: int,
+    img_w: int,
+    interpolation: transforms_F.InterpolationMode = transforms_F.InterpolationMode.BICUBIC,
+) -> torch.Tensor | Image.Image:
+    """Scale uniformly to cover ``(img_h, img_w)``, then center-crop."""
+    resize = ResizeSmallestSideAspectPreserving(
+        args={"img_w": img_w, "img_h": img_h, "interpolation": interpolation}
+    )
+    crop = CenterCrop(args={"img_w": img_w, "img_h": img_h})
+    return crop(resize(video))
+
+
 class Normalize:
     def __init__(self, args: Optional[dict] = None) -> None:
         self.args = args

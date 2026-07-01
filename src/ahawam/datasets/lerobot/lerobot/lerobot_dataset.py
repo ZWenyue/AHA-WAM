@@ -482,7 +482,17 @@ class LeRobotDataset(torch.utils.data.Dataset):
             self.repo_id, self.root, self.revision, force_cache_sync=force_cache_sync
         )
         if self.episodes is not None and self.meta._version >= packaging.version.parse("v2.1"):
-            episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in self.episodes]
+            valid_episodes = [
+                ep_idx for ep_idx in self.episodes if ep_idx in self.meta.episodes_stats
+            ]
+            missing_stats = sorted(set(self.episodes) - set(valid_episodes))
+            if missing_stats:
+                logging.warning(
+                    "Episodes %s missing from episodes_stats for %s; excluding from stats aggregation.",
+                    missing_stats,
+                    self.repo_id,
+                )
+            episodes_stats = [self.meta.episodes_stats[ep_idx] for ep_idx in valid_episodes]
             self.stats = aggregate_stats(episodes_stats)
 
         # Load actual data

@@ -1,5 +1,6 @@
 import hashlib
 import os
+import time
 from collections import OrderedDict
 from typing import Optional
 import numpy as np
@@ -12,7 +13,12 @@ from omegaconf import DictConfig, OmegaConf
 from hydra.utils import instantiate
 from .base_lerobot_dataset import BaseLerobotDataset
 from .utils.normalizer import save_dataset_stats_to_json, load_dataset_stats_from_json
-from ..dataset_utils import ResizeSmallestSideAspectPreserving, CenterCrop, Normalize
+from ..dataset_utils import (
+    CenterCrop,
+    Normalize,
+    ResizeSmallestSideAspectPreserving,
+    resize_center_crop,
+)
 from ahawam.utils.logging_config import get_logger
 from ahawam.utils import misc
 
@@ -26,6 +32,23 @@ def _is_main_process_without_init() -> bool:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return torch.distributed.get_rank() == 0
     return int(os.environ.get("RANK", "0")) == 0
+
+
+def _world_size_without_init() -> int:
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        return torch.distributed.get_world_size()
+    return int(os.environ.get("WORLD_SIZE", "1"))
+
+
+def _wait_for_dataset_stats_file(stats_path: str, *, timeout_s: float = 3600.0) -> dict:
+    deadline = time.time() + timeout_s
+    while not os.path.exists(stats_path):
+        if time.time() > deadline:
+            raise TimeoutError(
+                f"Timed out waiting for dataset stats file: {stats_path}"
+            )
+        time.sleep(0.5)
+    return load_dataset_stats_from_json(stats_path)
 
 
 class RobotVideoDataset(torch.utils.data.Dataset):
@@ -43,6 +66,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         pretrained_norm_stats=None,
         val_set_proportion=0.05,
         is_training_set=False,
+        seed=42,
         global_sample_stride=1,
         action_video_freq_ratio: int = 1,
         skip_padding_as_possible: bool = False,
@@ -118,6 +142,7 @@ class RobotVideoDataset(torch.utils.data.Dataset):
             action_size=num_frames - 1,
             val_set_proportion=val_set_proportion,
             is_training_set=is_training_set,
+            seed=seed,
             global_sample_stride=global_sample_stride,
             image_sample_indices=image_sample_indices,
         )
@@ -176,17 +201,16 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                     raise ValueError(
                         "pretrained_norm_stats must be provided for validation/test sets since we don't want to calculate stats on them."
                     )
+                work_dir = misc.get_work_dir()
+                if work_dir is None:
+                    raise ValueError(
+                        "Failed to resolve work directory for dataset stats."
+                    )
+                stats_path = os.path.join(work_dir, "dataset_stats.json")
                 if _is_main_process_without_init():
                     logger.info("Calculating dataset stats for normalization...")
                     dataset_stats = self.lerobot_dataset.get_dataset_stats(processor)
-                    work_dir = misc.get_work_dir()
-                    if work_dir is None:
-                        raise ValueError(
-                            "Failed to resolve work directory for dataset stats."
-                        )
-                    save_dataset_stats_to_json(
-                        dataset_stats, os.path.join(work_dir, "dataset_stats.json")
-                    )
+                    save_dataset_stats_to_json(dataset_stats, stats_path)
                 else:
                     dataset_stats = None
                 if (
@@ -196,6 +220,13 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                     obj_list = [dataset_stats]
                     torch.distributed.broadcast_object_list(obj_list, src=0)
                     dataset_stats = obj_list[0]
+                elif _world_size_without_init() > 1:
+                    if dataset_stats is None:
+                        logger.info(
+                            "Loading dataset stats written by main process: %s",
+                            stats_path,
+                        )
+                        dataset_stats = _wait_for_dataset_stats_file(stats_path)
             else:
                 dataset_stats = load_dataset_stats_from_json(pretrained_norm_stats)
                 logger.info(f"Using dataset stats: {pretrained_norm_stats}")
@@ -209,6 +240,11 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                         dataset_stats, os.path.join(work_dir, "dataset_stats.json")
                     )
 
+            if dataset_stats is None:
+                raise ValueError(
+                    "Failed to resolve dataset normalization stats. "
+                    "Ensure rank 0 can write dataset_stats.json before other ranks load it."
+                )
             processor.set_normalizer_from_stats(dataset_stats)
             self.lerobot_dataset.set_processor(processor)
 
@@ -318,24 +354,10 @@ class RobotVideoDataset(torch.utils.data.Dataset):
                 raise ValueError(
                     f"`concat_multi_camera='robotwin'` requires exactly 3 cameras, got {num_cameras}"
                 )
-            cam_top = transforms_F.resize(
-                video[0],
-                size=[256, 320],
-                interpolation=transforms_F.InterpolationMode.BILINEAR,
-                antialias=True,
-            )
-            cam_left = transforms_F.resize(
-                video[1],
-                size=[128, 160],
-                interpolation=transforms_F.InterpolationMode.BILINEAR,
-                antialias=True,
-            )
-            cam_right = transforms_F.resize(
-                video[2],
-                size=[128, 160],
-                interpolation=transforms_F.InterpolationMode.BILINEAR,
-                antialias=True,
-            )
+            bilinear = transforms_F.InterpolationMode.BILINEAR
+            cam_top = resize_center_crop(video[0], img_h=256, img_w=320, interpolation=bilinear)
+            cam_left = resize_center_crop(video[1], img_h=128, img_w=160, interpolation=bilinear)
+            cam_right = resize_center_crop(video[2], img_h=128, img_w=160, interpolation=bilinear)
             bottom = torch.cat([cam_left, cam_right], dim=-1)
             video = torch.cat([cam_top, bottom], dim=-2)
         elif num_cameras > 1:

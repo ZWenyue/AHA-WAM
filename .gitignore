@@ -245,3 +245,9 @@ manifest.json
 wandb/
 onelogger.err
 onelogger.log
+
+# checkpoints
+checkpoints/
+user_checkpoints/
+
+results/

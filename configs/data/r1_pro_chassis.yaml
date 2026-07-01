@@ -1,0 +1,61 @@
+train:
+  _target_: ahawam.datasets.lerobot.robot_video_dataset.RobotVideoDataset
+  dataset_dirs:
+    - /mnt/r/DATA/FW/r1_pro_data_convert_chassis
+  shape_meta:
+    images:
+      - key: head_rgb
+        lerobot_key: head_rgb
+        raw_shape: [3, 360, 640]
+        shape: [3, 240, 320]
+      - key: left_wrist_rgb
+        lerobot_key: left_wrist_rgb
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+      - key: right_wrist_rgb
+        lerobot_key: right_wrist_rgb
+        raw_shape: [3, 480, 640]
+        shape: [3, 240, 320]
+    action:
+      - key: default
+        lerobot_key: actions
+        raw_shape: 23
+        shape: 23
+    state:
+      - key: default
+        lerobot_key: state
+        raw_shape: 23
+        shape: 23
+  num_frames: 33
+  global_sample_stride: 1
+  action_video_freq_ratio: 4
+  video_size: [384, 320]
+  camera_key: null
+  val_set_proportion: 0.0
+  is_training_set: true
+  pretrained_norm_stats: null
+  skip_padding_as_possible: false
+  concat_multi_camera: "robotwin"
+  processor:
+    _target_: ahawam.datasets.lerobot.processors.ahawam_processor.AHAWAMProcessor
+    shape_meta: ${data.train.shape_meta}
+    num_obs_steps: ${data.train.num_frames}
+    num_output_cameras: 3
+    action_output_dim: 23
+    proprio_output_dim: 23
+    action_state_transforms: null
+    use_stepwise_action_norm: false
+    norm_default_mode: "q01/q99"
+    norm_exception_mode: null
+    action_state_merger:
+      _target_: ahawam.datasets.lerobot.transforms.action_state_merger.ConcatLeftAlign
+    train_transforms:
+      - _target_: ahawam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: ahawam.datasets.lerobot.transforms.image.ResizeCenterCrop
+        size: [240, 320]
+    val_transforms:
+      - _target_: ahawam.datasets.lerobot.transforms.image.ToTensor
+      - _target_: ahawam.datasets.lerobot.transforms.image.ResizeCenterCrop
+        size: [240, 320]
+  text_embedding_cache_dir: ./data/text_embeds_cache/r1_pro_chassis
+  context_len: 128

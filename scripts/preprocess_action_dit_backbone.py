@@ -34,20 +34,29 @@ def _is_unresolved_interpolation(value: Any) -> bool:
     return isinstance(value, str) and "${" in value and "}" in value
 
 
-def _resolve_from_video_cfg(value: Any, video_cfg: dict[str, Any]) -> Any:
+def _resolve_interpolation(value: Any, namespace: str, source: dict[str, Any]) -> Any:
     if not _is_unresolved_interpolation(value):
         return value
     text = str(value).strip()
     if not (text.startswith("${") and text.endswith("}")):
         return value
     expr = text[2:-1]
-    if not expr.startswith("video_dit_config."):
+    prefix = f"{namespace}."
+    if not expr.startswith(prefix):
         return value
     key = expr.split(".", 1)[1]
-    if key not in video_cfg:
+    if key not in source:
         return value
-    resolved = video_cfg[key]
+    resolved = source[key]
     return value if _is_unresolved_interpolation(resolved) else resolved
+
+
+def _resolve_from_video_cfg(value: Any, video_cfg: dict[str, Any]) -> Any:
+    return _resolve_interpolation(value, "video_dit_config", video_cfg)
+
+
+def _resolve_from_model_cfg(value: Any, model_cfg: dict[str, Any]) -> Any:
+    return _resolve_interpolation(value, "model", model_cfg)
 
 
 def _interpolate_last_dim(tensor: torch.Tensor, new_size: int) -> torch.Tensor:
@@ -96,15 +105,19 @@ def _resize_tensor_to_shape(src: torch.Tensor, target_shape: tuple[int, ...]) ->
     return out.to(dtype=src.dtype)
 
 
-def _load_model_config(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def _load_model_config(path: Path) -> tuple[dict[str, Any], dict[str, Any], Any]:
     cfg = OmegaConf.load(str(path))
     if "video_dit_config" not in cfg or "action_dit_config" not in cfg:
         raise ValueError(
             f"`{path}` must contain both `video_dit_config` and `action_dit_config` at top level."
         )
 
-    video_cfg = OmegaConf.to_container(cfg.video_dit_config, resolve=False)
-    action_cfg = OmegaConf.to_container(cfg.action_dit_config, resolve=False)
+    model_cfg = OmegaConf.to_container(cfg, resolve=False)
+    if not isinstance(model_cfg, dict):
+        raise ValueError("Model config must resolve to a dict.")
+
+    video_cfg = model_cfg.get("video_dit_config")
+    action_cfg = model_cfg.get("action_dit_config")
     if not isinstance(video_cfg, dict) or not isinstance(action_cfg, dict):
         raise ValueError("`video_dit_config` and `action_dit_config` must resolve to dicts.")
 
@@ -118,6 +131,9 @@ def _load_model_config(path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
 
     for key in ["num_heads", "attn_head_dim", "num_layers", "text_dim", "freq_dim"]:
         action_cfg[key] = _resolve_from_video_cfg(action_cfg.get(key), video_cfg)
+
+    for key in ["action_chunk_size", "use_gradient_checkpointing"]:
+        action_cfg[key] = _resolve_from_model_cfg(action_cfg.get(key), model_cfg)
 
     return video_cfg, action_cfg, cfg
 
@@ -160,10 +176,22 @@ def main() -> None:
     torch_dtype = _parse_dtype(args.dtype)
     redirect_common_files = _parse_bool(cfg.get("redirect_common_files", False))
 
-    int_fields = ["hidden_dim", "action_dim", "ffn_dim", "num_layers", "num_heads", "attn_head_dim", "text_dim", "freq_dim"]
+    int_fields = [
+        "hidden_dim",
+        "action_dim",
+        "ffn_dim",
+        "num_layers",
+        "num_heads",
+        "attn_head_dim",
+        "text_dim",
+        "freq_dim",
+        "action_chunk_size",
+    ]
     for key in int_fields:
         action_cfg[key] = _require_int_config(action_cfg, key)
     action_cfg["eps"] = _require_float_config(action_cfg, "eps")
+    if _is_unresolved_interpolation(action_cfg.get("use_gradient_checkpointing")):
+        action_cfg["use_gradient_checkpointing"] = False
 
     print(f"[INFO] Loaded model config from {model_config_path}. "
           f"Preprocessing ActionDiT backbone with dtype={torch_dtype} on device={args.device}, "
@@ -178,7 +206,26 @@ def main() -> None:
     )
     video_expert = components.dit
 
-    action_expert = ActionDiT(**action_cfg).to(device=args.device, dtype=torch_dtype)
+    action_dit_kwargs = {
+        key: action_cfg[key]
+        for key in [
+            "hidden_dim",
+            "action_dim",
+            "ffn_dim",
+            "text_dim",
+            "freq_dim",
+            "eps",
+            "num_heads",
+            "attn_head_dim",
+            "num_layers",
+            "autoregressive_teacher_forcing",
+            "action_chunk_size",
+            "action_teacher_forcing_mask_mode",
+            "use_gradient_checkpointing",
+        ]
+        if key in action_cfg
+    }
+    action_expert = ActionDiT(**action_dit_kwargs).to(device=args.device, dtype=torch_dtype)
     if int(action_cfg["num_heads"]) != int(video_expert.num_heads):
         raise ValueError("ActionDiT `num_heads` must match video expert for MoT mixed attention.")
     if int(action_cfg["attn_head_dim"]) != int(video_expert.attn_head_dim):

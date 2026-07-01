@@ -1,0 +1,30 @@
+# AHAWAM real-robot deployment config for the r1_pro_chassis checkpoints.
+# Used to measure async control latency of the evaluated AHAWAM models.
+
+# Required paths (relative to project_root)
+checkpoint_path: ./user_checkpoints/0-50-ahawam/checkpoints/weights/step_002500.pt
+dataset_stats_path: ./user_checkpoints/0-50-ahawam/dataset_stats.json
+project_root: /mnt/r/share/zwy/Project/AHA-WAM
+
+# Hydra config composed from configs/deploy.yml, overriding the task group so the
+# model architecture matches the r1_pro_chassis (3-cam, 23-dim) checkpoint.
+hydra_config_name: deploy
+task: r1_pro_chassis_uncond_3cam_384_1e-4
+
+# Inference runtime
+device: cuda
+mixed_precision: bf16
+action_horizon: 32
+num_inference_steps: 10
+sigma_shift: null
+seed: null
+text_cfg_scale: 1.0
+negative_prompt: ""
+rand_device: cpu
+tiled: false
+warmup_rounds: 1
+
+# Robotwin 3-camera concat produces a 384x320 image; the wrapper resizes any
+# incoming front image to this size, matching the trained model input shape.
+video_height: 384
+video_width: 320
